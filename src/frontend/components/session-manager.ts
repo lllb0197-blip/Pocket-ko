@@ -1,0 +1,37 @@
+import {personaPicker} from './persona-picker.js'
+import {button,el} from '../shared.js'
+import type {FreeformDirectory} from '../../domain/freeform.js'
+
+export function renderSessionManager(directory:FreeformDirectory|null, drafts:Map<string,string>, busy:boolean, error:string, actions:{rename(id:string,name:string):void; remove(id:string):void; refresh():void}, filter:{personaId:string;query:string}={personaId:'',query:''}):HTMLElement {
+  const root=el('section','pocket-session-manager')
+  const title=el('h2','','세션 관리');title.tabIndex=-1
+  root.append(title,el('p','pocket-portal-intro','세계의 이름을 바꾸거나 필요 없는 세션을 지우세요. 복사된 롤플레이 채팅은 별개로 남아요.'))
+  const refresh=button('세션 새로고침','pocket-portal-action');refresh.disabled=busy;refresh.onclick=actions.refresh;root.append(refresh)
+  const list=el('div','pocket-session-manager');root.append(list)
+  const picker=personaPicker(directory?.personas || [],filter.personaId,filter.query,id=>{filter.personaId=id;render()},query=>{filter.query=query},true);root.insertBefore(picker.root,list)
+  const render=()=>{
+  list.replaceChildren()
+  if(!directory)list.append(el('p','','세션 불러오는 중…'))
+  else if(!directory.sessions.length)list.append(el('p','','자유 모드 세션이 아직 없어요.'))
+  const visible=(directory?.sessions || []).filter(s=>!filter.personaId || s.personaId===filter.personaId)
+  if(directory?.sessions.length && !visible.length)list.append(el('p','','이 페르소나의 세션이 없어요.'))
+  for(const session of visible) {
+    const card=el('section','pocket-session-card'),heading=el('h3','',session.name)
+    const label=el('label','pocket-lock-field',`${session.name} 이름`),name=el('input')
+    name.value=drafts.get(session.id) ?? session.name;name.maxLength=80;name.disabled=busy
+    name.dataset.sessionName=session.id;name.oninput=()=>drafts.set(session.id,name.value)
+    label.append(name)
+    const save=button('이름 저장','pocket-portal-action');save.setAttribute('aria-label',`${session.name} 이름 저장`);save.disabled=busy
+    save.onclick=()=>actions.rename(session.id,name.value)
+    const remove=button('세션 삭제','pocket-portal-action');remove.setAttribute('aria-label',`${session.name} 세션 삭제`);remove.disabled=busy;remove.onclick=()=>actions.remove(session.id)
+    const controls=el('div','pocket-session-actions');controls.append(save,remove)
+    card.append(heading,el('p','pocket-portal-intro',session.personaName),label,controls);list.append(card)
+  }
+  };render()
+  const status=el('p','pocket-lock-status',error);status.setAttribute('role',error?'alert':'status');root.append(status)
+  return root
+}
+
+export const SESSION_MANAGER_STYLES=`
+.pocket-session-manager{display:grid;gap:16px;padding-top:20px}.pocket-session-card{display:grid;gap:12px;padding:18px;border:1px solid var(--pocket-border);border-radius:14px;background:var(--pocket-surface);min-width:0}.pocket-session-card h3{margin:0;font-size:16px;overflow-wrap:anywhere}.pocket-session-card .pocket-portal-intro{margin:0}.pocket-session-actions{display:flex;flex-wrap:wrap;gap:8px}.pocket-session-actions button{flex:1 1 120px}
+`
