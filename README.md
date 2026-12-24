@@ -1,3 +1,21 @@
+# Pocket 한국어판
+
+[kittyafterdark/Pocket](https://github.com/kittyafterdark/Pocket) 0.6.0을 고친 비공식 버전입니다. 원작의 권리는 원작자에게 있습니다.
+
+## 원본과 다른 점
+
+- 화면을 한국어로 옮겼습니다.
+- 이름이 `가온 & 나래`처럼 된 캐릭터 카드는 연락처, 문자방, 장면 메모가 사람마다 따로 생깁니다. 카드 설명에 두 이름이 모두 있어야 나뉩니다.
+- 시트 제목에 이름을 넣으면(`## [Secret · 가온]`) 그 부분은 그 사람만 참고합니다.
+- 매 턴 채팅 모델에 보내는 안내문을 줄이고, 정해지지 않은 날씨와 시각은 보내지 않습니다.
+- OpenRouter의 딥시크·제미니에서 추론 끄기가 전달되지 않아 오래 추론하던 문제를 고쳤습니다.
+
+## 설치
+
+루미버스의 확장 화면에서 `https://github.com/lllb0197-blip/Pocket-ko` 주소로 설치합니다. 원본 Pocket과 식별자가 같아 둘을 함께 쓸 수는 없습니다.
+
+---
+
 <img width="1254" height="1254" alt="image" src="https://github.com/user-attachments/assets/5cae7d35-77d1-450b-9007-5e81ba1f9af2" />
 
 # Pocket

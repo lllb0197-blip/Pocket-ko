@@ -1,4 +1,5 @@
 import {normalizeDatingAttachment} from './lumistry-person.js'
+import { cardPersonId } from './cast.js'
 import { identityMatches } from './actor-identity.js'
 import {normalizeLumistryCapture} from './lumistry-sharing.js'
 import {normalizeSpotifyShare} from './spotify-share.js'
@@ -60,7 +61,7 @@ export function stableContactAccent(seed: string): string {
 }
 
 export function contactSourceKey(source: PocketContactSource): string {
-  if (source.kind === 'character') return `character:${source.characterId}`
+  if (source.kind === 'character') return `character:${cardPersonId(source.characterId, source.member)}`
   if (source.kind === 'council') return `council:${source.memberId || source.itemId}`
   return `npc:${source.sceneKey || ''}`
 }
@@ -75,7 +76,8 @@ export function contactAccent(contact: PocketContact): string {
 
 function normalizeSource(value: unknown, contactId: string, characterId: string, description: string): PocketContactSource {
   if (record(value) && value.kind === 'character') {
-    return { kind: 'character', characterId: clean(value.characterId, 180) || contactId }
+    const member = clean(value.member, 120)
+    return { kind: 'character', characterId: clean(value.characterId, 180) || contactId, ...(member ? { member } : {}) }
   }
   if (record(value) && value.kind === 'council') {
     return {
@@ -376,6 +378,8 @@ export function ensureDirectConversation(state: { contacts: PocketContact[]; con
 export function normalizeContactCollections(value: AnyRecord, context: {
   characterId: string
   characterName: string
+  /** People sharing the active card; each gets a contact. */
+  members?: string[]
   now: string
   makeId: (prefix: string) => string
   personaActorId?: string
@@ -387,25 +391,46 @@ export function normalizeContactCollections(value: AnyRecord, context: {
     .slice(0, MAX_CONTACTS)
   const suppressedSourceKeys = new Set((Array.isArray(value.suppressedContactSourceKeys) ? value.suppressedContactSourceKeys : []).map((entry) => clean(entry, 240)).filter(Boolean))
   const activeSourceKey = `character:${context.characterId}`
-  let current = contacts.find((entry) => entry.source.kind === 'character' && entry.source.characterId === context.characterId)
-  if (current && suppressedSourceKeys.has(activeSourceKey)) {
-    contacts.splice(contacts.indexOf(current), 1)
-    current = undefined
-  }
-  const canMaterializeActive = Boolean(context.characterId && context.characterId !== '_none' && !suppressedSourceKeys.has(activeSourceKey))
-  if (!current && canMaterializeActive) {
-    const matches = identityMatches(context.characterName, contacts, contact => [contact.name, ...(contact.aliases || [])])
-    if (matches.length === 1 && matches[0].source.kind === 'npc') {
-      current = matches[0]
-      current.aliases = [...new Set([...(current.aliases || []), current.name])]
-      current.name = context.characterName
-      current.source = { kind: 'character', characterId: context.characterId }
-    } else {
-      current = activeContact(context)
-      contacts.unshift(current)
+  const ofCard = (entry: PocketContact, member?: string) => entry.source.kind === 'character' && entry.source.characterId === context.characterId && entry.source.member === member
+  // Without a member list (failed card lookup, macro read) contacts that are already split stay as they are.
+  const alreadySplit = contacts.some((entry) => entry.source.kind === 'character' && entry.source.characterId === context.characterId && entry.source.member)
+  const people: Array<string | undefined> = context.members?.length ? context.members : alreadySplit ? [] : [undefined]
+  const actives: PocketContact[] = []
+  let joint: PocketContact | undefined
+  for (const member of people) {
+    const name = member || context.characterName
+    const source = { kind: 'character' as const, characterId: context.characterId, ...(member ? { member } : {}) }
+    let current = contacts.find((entry) => ofCard(entry, member))
+    if (!current && member) {
+      // A contact made before the split becomes the first member and keeps its history.
+      current = contacts.find((entry) => ofCard(entry))
+      if (current) { joint = current; current.source = source }
     }
-  } else if (current && context.characterName && context.characterName !== 'Character') {
-    current.name = context.characterName
+    const suppressed = suppressedSourceKeys.has(activeSourceKey) || suppressedSourceKeys.has(contactSourceKey(source))
+    if (current && suppressed) {
+      contacts.splice(contacts.indexOf(current), 1)
+      current = undefined
+    }
+    if (!current && !suppressed && context.characterId && context.characterId !== '_none') {
+      const matches = identityMatches(name, contacts, contact => [contact.name, ...(contact.aliases || [])])
+      if (matches.length === 1 && matches[0].source.kind === 'npc') {
+        current = matches[0]
+        current.aliases = [...new Set([...(current.aliases || []), current.name])]
+        current.name = name
+        current.source = source
+      } else {
+        current = activeContact({ ...context, characterName: name })
+        current.source = source
+        if (contacts.some((entry) => entry.id === current!.id)) {
+          current.id = cardPersonId(context.characterId, member)
+          current.accent = stableContactAccent(current.id)
+        }
+        contacts.splice(actives.length, 0, current)
+      }
+    } else if (current && name && name !== 'Character') {
+      current.name = name
+    }
+    if (current) actives.push(current)
   }
 
   const legacy = Number(value.version || 0) < 3 || (Array.isArray(value.contacts) && value.contacts.some((entry) => record(entry) && Array.isArray(entry.messages)))
@@ -453,6 +478,10 @@ export function normalizeContactCollections(value: AnyRecord, context: {
     duplicate.unread = Math.max(duplicate.unread, conversation.unread)
     duplicate.updatedAt = duplicate.messages.at(-1)?.createdAt || duplicate.updatedAt
   }
-  if (current && !(Array.isArray(value.suppressedDirectContactIds) && value.suppressedDirectContactIds.includes(current.id))) ensureDirectConversation({ contacts, conversations }, current.id, context.now, context.makeId)
+  for (const current of actives) {
+    if (Array.isArray(value.suppressedDirectContactIds) && value.suppressedDirectContactIds.includes(current.id)) continue
+    const direct = ensureDirectConversation({ contacts, conversations }, current.id, context.now, context.makeId)
+    if (current === joint) direct.title = current.name
+  }
   return { contacts: contacts.slice(0, MAX_CONTACTS), conversations: conversations.slice(0, MAX_CONVERSATIONS), migrated: legacy }
 }

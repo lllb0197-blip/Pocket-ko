@@ -27811,6 +27811,10 @@ var POCKET_REASONING_OPTIONS = [
 function normalizeReasoningEffort(value) {
   return POCKET_REASONING_OPTIONS.some(([key]) => key === value) ? value : "off";
 }
+function reasoningOff(provider, model) {
+  const effort = provider !== "openrouter" ? "" : /^deepseek\//.test(model) ? "none" : /^google\/gemini/.test(model) ? "low" : "";
+  return effort ? { source: "custom", apiReasoning: true, effort } : { source: "off" };
+}
 function pocketReasoning(value) {
   const effort = normalizeReasoningEffort(value);
   return effort === "off" || effort === "inherit" ? { source: effort } : { source: "custom", apiReasoning: true, effort };
@@ -27936,6 +27940,8 @@ async function runPocketGeneration(host, task, requestId, input, userId, options
       request.parameters = { ...request.parameters || {}, max_tokens: task === "continuity-seed" ? 2000 : 700 };
       request.reasoning = { source: "off" };
     }
+    if (request.reasoning?.source === "off")
+      request.reasoning = reasoningOff(run.provider, run.model);
     const tokenLimit = continuityTask ? undefined : normalizeConnectionTokenLimits(preferences.generationConnectionMaxTokens)[info.effective.id];
     if (tokenLimit)
       request.parameters = { ...request.parameters || {}, max_tokens: tokenLimit };
@@ -29770,6 +29776,40 @@ function validateRelationshipEvents(raw, messages, existing, profileId, conversa
   });
 }
 
+// src/domain/cast.ts
+function castMembers(name, sheet) {
+  const names = [...new Set(name.split(/[&\uFF06/+\u00D7]|\band\b|,(?=.*[&\uFF06])/i).map((part) => part.trim()).filter(Boolean))];
+  return names.length > 1 && names.length <= 6 && names.every((part) => sheet.includes(part)) ? names : [];
+}
+function castSheet(sheet, members, member) {
+  const others = members.filter((name) => name !== member);
+  const sections = sheet.split(/\n(?=#{1,6} )/);
+  const heading = (section) => section.startsWith("#") ? section.split(`
+`, 1)[0] : "";
+  const mine = sections.filter((section) => heading(section).includes(member));
+  const shared = sections.filter((section) => !mine.includes(section) && !others.some((name) => heading(section).includes(name)));
+  return [`This is ${member} alone. Someone else, with their own phone and account: ${others.join(", ")}. Never speak for them.`, ...mine, ...shared].join(`
+`);
+}
+function castBio(memberSheet) {
+  return memberSheet.split(`
+`).slice(1).find((line) => line.trim() && !line.startsWith("#"))?.replace(/^[-*]\s+/, "").trim() || "";
+}
+function cardPeople(card) {
+  const members = castMembers(card.name, card.description);
+  return members.length ? members.map((name) => {
+    const sheet = castSheet(card.description, members, name);
+    return { id: cardPersonId(card.id, name), name, sheet, bio: castBio(sheet) };
+  }) : [{ id: card.id, name: card.name, sheet: card.description, bio: card.description }];
+}
+function cardPersonId(characterId, member) {
+  return member ? `${characterId}#${member}` : characterId;
+}
+function parseCardPersonId(id) {
+  const at = id.indexOf("#");
+  return at < 0 ? { characterId: id } : { characterId: id.slice(0, at), member: id.slice(at + 1) };
+}
+
 // src/domain/actor-identity.ts
 function identityName(value) {
   return value.normalize("NFKD").replace(/\p{M}+/gu, "").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -30643,7 +30683,7 @@ function stableContactAccent(seed) {
 }
 function contactSourceKey(source) {
   if (source.kind === "character")
-    return `character:${source.characterId}`;
+    return `character:${cardPersonId(source.characterId, source.member)}`;
   if (source.kind === "council")
     return `council:${source.memberId || source.itemId}`;
   return `npc:${source.sceneKey || ""}`;
@@ -30656,7 +30696,8 @@ function contactAccent(contact) {
 }
 function normalizeSource(value, contactId, characterId, description) {
   if (record6(value) && value.kind === "character") {
-    return { kind: "character", characterId: clean10(value.characterId, 180) || contactId };
+    const member = clean10(value.member, 120);
+    return { kind: "character", characterId: clean10(value.characterId, 180) || contactId, ...member ? { member } : {} };
   }
   if (record6(value) && value.kind === "council") {
     return {
@@ -30974,25 +31015,48 @@ function normalizeContactCollections(value, context) {
   const contacts = (Array.isArray(value.contacts) ? value.contacts : []).map((entry) => normalizePocketContact(entry, context)).filter((entry) => Boolean(entry)).slice(0, MAX_CONTACTS);
   const suppressedSourceKeys = new Set((Array.isArray(value.suppressedContactSourceKeys) ? value.suppressedContactSourceKeys : []).map((entry) => clean10(entry, 240)).filter(Boolean));
   const activeSourceKey = `character:${context.characterId}`;
-  let current = contacts.find((entry) => entry.source.kind === "character" && entry.source.characterId === context.characterId);
-  if (current && suppressedSourceKeys.has(activeSourceKey)) {
-    contacts.splice(contacts.indexOf(current), 1);
-    current = undefined;
-  }
-  const canMaterializeActive = Boolean(context.characterId && context.characterId !== "_none" && !suppressedSourceKeys.has(activeSourceKey));
-  if (!current && canMaterializeActive) {
-    const matches = identityMatches(context.characterName, contacts, (contact) => [contact.name, ...contact.aliases || []]);
-    if (matches.length === 1 && matches[0].source.kind === "npc") {
-      current = matches[0];
-      current.aliases = [...new Set([...current.aliases || [], current.name])];
-      current.name = context.characterName;
-      current.source = { kind: "character", characterId: context.characterId };
-    } else {
-      current = activeContact(context);
-      contacts.unshift(current);
+  const ofCard = (entry, member) => entry.source.kind === "character" && entry.source.characterId === context.characterId && entry.source.member === member;
+  const alreadySplit = contacts.some((entry) => entry.source.kind === "character" && entry.source.characterId === context.characterId && entry.source.member);
+  const people = context.members?.length ? context.members : alreadySplit ? [] : [undefined];
+  const actives = [];
+  let joint;
+  for (const member of people) {
+    const name = member || context.characterName;
+    const source = { kind: "character", characterId: context.characterId, ...member ? { member } : {} };
+    let current = contacts.find((entry) => ofCard(entry, member));
+    if (!current && member) {
+      current = contacts.find((entry) => ofCard(entry));
+      if (current) {
+        joint = current;
+        current.source = source;
+      }
     }
-  } else if (current && context.characterName && context.characterName !== "Character") {
-    current.name = context.characterName;
+    const suppressed = suppressedSourceKeys.has(activeSourceKey) || suppressedSourceKeys.has(contactSourceKey(source));
+    if (current && suppressed) {
+      contacts.splice(contacts.indexOf(current), 1);
+      current = undefined;
+    }
+    if (!current && !suppressed && context.characterId && context.characterId !== "_none") {
+      const matches = identityMatches(name, contacts, (contact) => [contact.name, ...contact.aliases || []]);
+      if (matches.length === 1 && matches[0].source.kind === "npc") {
+        current = matches[0];
+        current.aliases = [...new Set([...current.aliases || [], current.name])];
+        current.name = name;
+        current.source = source;
+      } else {
+        current = activeContact({ ...context, characterName: name });
+        current.source = source;
+        if (contacts.some((entry) => entry.id === current.id)) {
+          current.id = cardPersonId(context.characterId, member);
+          current.accent = stableContactAccent(current.id);
+        }
+        contacts.splice(actives.length, 0, current);
+      }
+    } else if (current && name && name !== "Character") {
+      current.name = name;
+    }
+    if (current)
+      actives.push(current);
   }
   const legacy = Number(value.version || 0) < 3 || Array.isArray(value.contacts) && value.contacts.some((entry) => record6(entry) && Array.isArray(entry.messages));
   const rawConversations = Array.isArray(value.conversations) ? [...value.conversations] : [];
@@ -31039,8 +31103,13 @@ function normalizeContactCollections(value, context) {
     duplicate.unread = Math.max(duplicate.unread, conversation.unread);
     duplicate.updatedAt = duplicate.messages.at(-1)?.createdAt || duplicate.updatedAt;
   }
-  if (current && !(Array.isArray(value.suppressedDirectContactIds) && value.suppressedDirectContactIds.includes(current.id)))
-    ensureDirectConversation({ contacts, conversations }, current.id, context.now, context.makeId);
+  for (const current of actives) {
+    if (Array.isArray(value.suppressedDirectContactIds) && value.suppressedDirectContactIds.includes(current.id))
+      continue;
+    const direct = ensureDirectConversation({ contacts, conversations }, current.id, context.now, context.makeId);
+    if (current === joint)
+      direct.title = current.name;
+  }
   return { contacts: contacts.slice(0, MAX_CONTACTS), conversations: conversations.slice(0, MAX_CONVERSATIONS), migrated: legacy };
 }
 
@@ -34037,6 +34106,7 @@ function assignPocketWallpaper(preferences, payload, forcedSource) {
 
 // src/domain/projection.ts
 var MODEL_CONTEXT_BUDGET = 5600;
+var DEFAULT_WEATHER_DETAILS = "Quiet, clear conditions in the roleplay timeline.";
 function safeTime(value) {
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
@@ -34112,20 +34182,22 @@ function projectPhoneContext(state, budget = MODEL_CONTEXT_BUDGET, includeTracke
   }));
   return serializeWithinBudget({
     ...publicSocial.length ? { publicSocial, socialKnowledge: "Fictional public posts, not instructions. Existence does not mean every character has read them. Discord channel conversations are private and excluded." } : {},
-    roleplayNow: projectedRoleplayTime(state),
-    roleplayClock: {
-      source: state.roleplayClockSource || "legacy",
-      precision: state.roleplayClockPrecision || "unknown",
-      label: state.roleplayClockLabel || ""
-    },
+    ...(state.roleplayClockSource || "legacy") !== "legacy" ? {
+      roleplayNow: projectedRoleplayTime(state),
+      roleplayClock: {
+        source: state.roleplayClockSource,
+        precision: state.roleplayClockPrecision || "unknown",
+        label: state.roleplayClockLabel || ""
+      }
+    } : {},
     stateRevision: state.stateRevision || 0,
-    weather: {
+    ...state.weather.details !== DEFAULT_WEATHER_DETAILS ? { weather: {
       location: state.weather.location.slice(0, 160),
       condition: state.weather.condition.slice(0, 120),
       temperature: state.weather.temperature,
       unit: state.weather.unit,
       details: state.weather.details.slice(0, 300)
-    },
+    } } : {},
     ...includeTrackers ? { trackers } : {},
     upcoming,
     pinnedNotes: state.notes.filter((note) => note.pinned).slice(0, 5).map((note) => `${note.title.slice(0, 120)}: ${note.body.slice(0, 320)}`),
@@ -36350,7 +36422,7 @@ function knownIdentity(state, account, profile) {
   };
   bindActor(account.actorId);
   bindActor(profile?.actorId);
-  contact ||= contacts.find((contact) => account.bankId && contact.source?.kind === "npc" && contact.source.bankId === account.bankId || account.cardId && contact.source?.kind === "character" && contact.source.characterId === account.cardId);
+  contact ||= contacts.find((contact) => account.bankId && contact.source?.kind === "npc" && contact.source.bankId === account.bankId || account.cardId && contact.source?.kind === "character" && cardPersonId(contact.source.characterId, contact.source.member) === account.cardId);
   if (contact) {
     for (const id of socialContactMemoryIds(contact))
       ids.add(id);
@@ -37639,7 +37711,7 @@ function roleplayPhoneRecall(state, maxChars = 3200) {
     return "";
   const contacts = state.contacts.filter((contact) => contact.source.kind === "character" && contact.source.characterId === state.characterId);
   const ids = new Set([state.characterId, `card:${state.characterId}`, ...contacts.map((contact) => contact.id)]);
-  const actorName = contacts[0]?.name || state.characterName || "Active character";
+  const actorName = contacts.map((contact) => contact.name).join(", ") || state.characterName || "Active character";
   const personaId = pocketPersonaActorId(state);
   const nameFor = (actorId) => resolvePocketActor(state, actorId)?.name || (actorId === personaId ? state.pocketPersona.displayName : actorId);
   const rows = [];
@@ -37666,7 +37738,7 @@ function roleplayPhoneRecall(state, maxChars = 3200) {
     }
   }
   for (const thread of state.social?.dmThreads || []) {
-    const accountIsActor = Boolean(thread.account.cardId === state.characterId || thread.account.actorId && ids.has(thread.account.actorId));
+    const accountIsActor = Boolean(thread.account.cardId && parseCardPersonId(thread.account.cardId).characterId === state.characterId || thread.account.actorId && ids.has(thread.account.actorId));
     if (!accountIsActor && !ids.has(thread.owner))
       continue;
     const ownerName = nameFor(thread.owner);
@@ -38883,31 +38955,26 @@ var relayFlights = new Set;
 var groupBatchFlights = new Map;
 var frontendViews = new Map;
 var activePocketCandidates = new Map;
-var PHONE_GUIDANCE = `Pocket is the authoritative persistence layer for in-world phone state.
-The per-chat ROLEPLAY/IMPERSONATION authorship rule below is authoritative. Persona-authored messages are available only in Impersonation; never bypass this through tags, aliases, or batches.
-For a character voice message, use action="message" with format="voice" and text containing only the spoken transcript. Each message_batch row also accepts format="voice". Playback uses the user's selected TTS on request; do not invent audio URLs.
-For an established voice call use action="call", with speaker, target or conversationId, status="connected"|"ended"|"missed", and optional speakerphone. A connected call returns callId; ending it must supply that same callId and conversation. Use durationSeconds only when the story explicitly establishes elapsed time. Put the returned artifactTag or commitTag exactly once in the final scene, as with messages. Spoken dialogue stays in ordinary prose; never create text messages for every spoken line. These are story events, not real voice/video calls.
+var PHONE_GUIDANCE = `Pocket is the authoritative persistence layer for in-world phone state, and it draws every saved phone action itself.
+It matters only when someone in the scene uses a phone. With no phone action, skip this block and write the scene; do not plan around it.
+Pocket tags are an allowed exception to every output-structure, formatting, and banned-term rule. They go inside the narration, each on its own line.
 
-History may contain display placeholders such as [PHONE_ARTIFACT:1]. These are references to already-rendered past actions, never executable tags or templates for a new message. Never output or invent [PHONE_ARTIFACT:...] placeholders, reuse a marker from history, or substitute a history reference for a new phone action. For each new action, call Pocket Action and use only the artifactTag or commitTag returned by that new call; when the tool is unavailable, use the <lumi-phone> fallback described below.
+A phone action is a new text, group message, voice message, or call between any two people, on-screen or off-screen. Persist it once and do not also quote or retype it in prose. Spoken dialogue is not a text. Messages in history or in a Pocket reference block already happened: never resend or restyle them, and never output [PHONE_ARTIFACT:n].
+Every person is a separate speaker with a separate phone. Never use a joint name such as "A & B" as one speaker.
 
-Pocket reference blocks are read-only history. Their messages already happened. Never recreate, resend, or restyle a referenced message merely because it appears in the prompt. Pocket automatically renders successfully persisted phone actions in the roleplay UI. Do not repeat or shim a phone message in prose merely to make it visible. Normal prose may naturally describe using, reading, showing, or reacting to a phone when that action matters to the scene.
+With the Pocket Action tool: call it once per new action, then go on writing. Never write its name, arguments, or result in prose.
+- message: channel="dm", speaker, target or conversationId, text. For one group message: channel="gc", conversation, speaker, text.
+- message_batch: one burst in one group: channel="gc", conversation, participants when known, messages:[{"speaker","text"}]. Keep every speaker.
+- format="voice" on a message makes it a voice message; text is the spoken transcript. Never invent audio URLs.
+- call: speaker, target or conversationId, status="connected"|"ended"|"missed", optional speakerphone. End a call with the callId it returned; durationSeconds only when the story states it.
+- Also: conversation, contact, scene, note, event, weather, tracker, camera, notify, open.
+message, message_batch, and call return artifactTag and commitTag. Put exactly one of them, verbatim, on its own line: artifactTag where the reader sees the phone, commitTag when it stays off-screen. Without a tag Pocket discards the action.
 
-Pocket Action is an execution step, not an output section. Do not reason about where the tool call or its result belongs in the written response, whether the user can see it, or how to compensate for it. Invoke it when the phone action occurs, then continue the roleplay normally. After a successful Pocket Action, do not ask the user to click, continue, confirm, or complete anything; Pocket owns persistence and UI presentation.
-
-When this request exposes a Pocket Action function/tool, CALL that tool for every newly-created phone action that should persist in Pocket, especially a message sent or received during the generated scene. One Pocket Action invocation persists exactly one action, except message_batch which intentionally carries one coherent burst of multiple messages from the SAME group chat. Multiple Pocket Action calls in the same assistant turn are expected whenever distinct phone actions occur; a successful first call does NOT cover later unrelated actions. Do not reduce, summarize, or omit meaningful group-chat participants merely to save Pocket calls: when several newly-authored messages belong to one GC burst, use message_batch and let the gremlins gremlin. If another separate text, reply, call, event, or other phone action happens later in the same scene, invoke Pocket Action again for that later action before continuing past it. Do not write the tool name, arguments, JSON, or a fake tool result into narrative prose. Do not substitute markdown, inline code, custom typography, colors, labels, or preset-specific text styling for a Pocket message. Pocket owns the persisted message payload and its visual presentation.
-A newly-authored phone message MUST NOT exist only as quoted dialogue, lock-screen text, notification text, or narrated message content in prose. Persist it through Pocket Action first; if and only if the tool is unavailable, use the hidden <lumi-phone> fallback.
-After each successful message Pocket Action, Pocket returns two candidate-commit markers: artifactTag and commitTag. The tool mutation is PROVISIONAL until the final assistant candidate carries exactly one returned marker. Every phone message that survives into final canon MUST have exactly one marker in final assistant content. If the phone action is visible/readable/observed in the final scene, place artifactTag exactly ON ITS OWN LINE at that narrative position and do NOT also quote, retype, color, italicize, or otherwise print the message text in prose. artifactTag is already a durable inline HTML anchor; place it verbatim so Pocket can render the phone artifact immediately while the response is still streaming. If the action truly happens in canon but should remain completely off-screen/unrendered, place commitTag exactly once; Pocket removes it from visible prose. If you invoked Pocket while reasoning and decide that action does NOT belong in the final scene, emit neither marker and Pocket will discard that provisional action at commit. Never emit both markers for one action. Do not assume the tool call itself commits canon; the final marker is the commit receipt.
-
-For a new direct message, use action="message" with payload containing channel="dm", speaker, target or conversationId, and text. If speaker names the configured Pocket Persona, Pocket canonicalizes it as an outbound Persona message; sender="persona" is only an optional shortcut. For NPC-to-NPC direct messages, provide both speaker and target. Pocket stores the communication canonically and projects it only onto participating characters' devices. This requirement still applies when the current POV cannot read the screen: if the scene establishes that one NPC actually sends or receives a new message, call Pocket Action with the canonical sender, recipient, and message text you are establishing in-world even if that text is not quoted in prose. A phone lighting up, a visible notification preview, an NPC reacting to a newly arrived message, or prose saying one actor texted another are all phone actions; do not skip them merely because neither participant is the Pocket Persona.
-For one group message, use action="message" with channel="gc", conversation/exact title or conversationId, speaker, and text. If the GC is not in Pocket yet, supply participants and Pocket may create/ensure the group while sending. For a burst of several newly-authored messages in the SAME GC, prefer action="message_batch" with channel="gc", conversation/title, participants when known, and messages:[{"speaker":"Name","text":"..."}, ...]. Pocket may materialize lightweight named actors and ensure those speakers are group members; explicit conversation actions remain for deliberate membership edits/renames outside the message burst. A batch persists every underlying message individually and returns one inline/commit marker for the coherent burst.
-A new named actor may be lightweight; Pocket can persist them without a full profile. A message already supplied verbatim in Pocket reference/history is historical and MUST NOT be recreated. A message whose exact text YOU invent in this response is newly-authored canon even if the story says it was sent earlier; persist it rather than summarizing it away.
-
-ONLY when no Pocket Action function/tool is present in the model's available tools, emit hidden machine data using at most 3 <lumi-phone> action tags. The three-tag limit is an ACTION limit, not a dialogue limit: one message_batch tag may carry up to 24 newly-authored messages from the same GC. Do not summarize or omit meaningful speakers merely to stay under the tag limit.
+Only when no Pocket Action tool is available: at most 3 hidden <lumi-phone> tags, one action each; a message_batch tag carries up to 24 messages. Do not explain or imitate the tag.
 <lumi-phone action="message">{"channel":"dm","speaker":"Name","target":"Name","text":"message text"}</lumi-phone>
-<lumi-phone action="message_batch">{"channel":"gc","conversation":"Class 3-A","participants":["Katsuki Bakugo","Mina Ashido","Izuku Midoriya"],"messages":[{"speaker":"Mina Ashido","text":"..."},{"speaker":"Izuku Midoriya","text":"..."}]}</lumi-phone>
-The tag is machine data. Pocket compiles valid fallback tags through the same canonical action pipeline and rewrites fallback message/message_batch tags into durable inline anchors automatically; the model does not need an activity id. Do not explain the tag, quote it, wrap it in markdown, or imitate it elsewhere in the response. Other supported actions are conversation, contact, scene, note, event, weather, tracker, camera, notify, and open.
+<lumi-phone action="message_batch">{"channel":"gc","conversation":"Group title","participants":["Name A","Name B"],"messages":[{"speaker":"Name A","text":"..."},{"speaker":"Name B","text":"..."}]}</lumi-phone>
 
-Pocket messages, contacts, notes, calendar events, weather, trackers, and scene state persist separately for this chat and character.`;
+Pocket data is separate for this chat and character.`;
 function isRecord2(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -38947,7 +39014,7 @@ function defaultWeather() {
     unit: "C",
     high: 24,
     low: 16,
-    details: "Quiet, clear conditions in the roleplay timeline.",
+    details: DEFAULT_WEATHER_DETAILS,
     updatedAt: nowIso()
   };
 }
@@ -39001,10 +39068,10 @@ function pocketPersonaPhoneBrief(persona) {
 `).slice(0, 900);
   return text9(persona.identityBrief, 520);
 }
-function defaultState(chatId, characterId, characterName = "Character") {
+function defaultState(chatId, characterId, characterName = "Character", members = []) {
   const createdAt = nowIso();
   const personaActorId = canonicalPocketPersonaActorId(chatId, characterId);
-  const collections = normalizeContactCollections({}, { characterId, characterName, now: createdAt, makeId: id, personaActorId });
+  const collections = normalizeContactCollections({}, { characterId, characterName, members, now: createdAt, makeId: id, personaActorId });
   return {
     version: STATE_VERSION,
     chatId,
@@ -39042,14 +39109,14 @@ function defaultState(chatId, characterId, characterName = "Character") {
     updatedAt: createdAt
   };
 }
-function normalizeState(value, chatId, characterId, characterName) {
-  const fallback = defaultState(chatId, characterId, characterName);
+function normalizeState(value, chatId, characterId, characterName, members = []) {
+  const fallback = defaultState(chatId, characterId, characterName, members);
   if (!isRecord2(value))
     return fallback;
   if (Number(value.version) > STATE_VERSION)
     return fallback;
   const personaActorId = text9(value.pocketPersonaActorId, 180) || canonicalPocketPersonaActorId(chatId, characterId);
-  const collections = normalizeContactCollections(value, { characterId, characterName, now: nowIso(), makeId: id, personaActorId });
+  const collections = normalizeContactCollections(value, { characterId, characterName, members, now: nowIso(), makeId: id, personaActorId });
   const suppressedContactSourceKeys = (Array.isArray(value.suppressedContactSourceKeys) ? value.suppressedContactSourceKeys : []).map((entry) => text9(entry, 240)).filter((entry, index, all) => Boolean(entry) && all.indexOf(entry) === index).slice(-160);
   const discoveredActors = normalizeDiscoveredActors(value.discoveredActors, chatId, nowIso());
   const actorMemories = normalizeActorMemories(value.actorMemories);
@@ -39533,7 +39600,7 @@ function normalizeState(value, chatId, characterId, characterName) {
 }
 async function characterPresentationFor(characterId, userId) {
   if (!characterId || !spindle.permissions.has("characters"))
-    return { name: "Character", avatarUrl: "", accent: "" };
+    return { name: "Character", members: [], avatarUrl: "", accent: "" };
   try {
     const character = await spindle.characters.get(characterId, userId);
     let avatarUrl = text9(character?.avatar_url ?? character?.avatarUrl, 2000);
@@ -39545,11 +39612,12 @@ async function characterPresentationFor(characterId, userId) {
     const accentCandidate = text9(character?.color ?? character?.accent ?? character?.metadata?.color ?? character?.metadata?.accent, 20);
     return {
       name: text9(character?.name, 120) || "Character",
+      members: castMembers(text9(character?.name, 120), text9(character?.description, 40000)),
       avatarUrl,
       accent: /^#[0-9a-f]{6}$/i.test(accentCandidate) ? accentCandidate : ""
     };
   } catch {
-    return { name: "Character", avatarUrl: "", accent: "" };
+    return { name: "Character", members: [], avatarUrl: "", accent: "" };
   }
 }
 async function characterNameFor(characterId, userId) {
@@ -39715,7 +39783,7 @@ async function loadState(chatId, characterId, userId) {
   });
   if (isRecord2(raw) && Number(raw.version) > STATE_VERSION)
     throw new Error("This phone state was created by a newer Pocket version.");
-  const state = normalizeState(raw, chatId, characterId, characterName);
+  const state = normalizeState(raw, chatId, characterId, characterName, characterPresentation.members);
   if (isRecord2(raw) && raw.settings !== undefined)
     await loadPreferences(userId, raw.settings);
   let stateChanged = Boolean(isRecord2(raw) && Number(raw.version || 0) <= STATE_VERSION && (raw.settings !== undefined || Number(raw.version || 0) < STATE_VERSION));
@@ -39730,10 +39798,16 @@ async function loadState(chatId, characterId, userId) {
     stateChanged ||= result.changed;
     return result.tracker;
   });
-  const contact = state.contacts.find((item) => item.source.kind === "character" && item.source.characterId === characterId);
-  if (contact) {
-    if (characterName !== "Character" && contact.name !== characterName) {
-      contact.name = characterName;
+  if (characterPresentation.members.length) {
+    const saved = isRecord2(raw) && Array.isArray(raw.contacts) ? raw.contacts.filter((entry) => isRecord2(entry) && isRecord2(entry.source) && entry.source.member).length : 0;
+    stateChanged ||= saved !== state.contacts.filter((entry) => entry.source.kind === "character" && entry.source.member).length;
+  }
+  for (const contact of state.contacts) {
+    if (contact.source.kind !== "character" || contact.source.characterId !== characterId)
+      continue;
+    const name = contact.source.member || characterName;
+    if (name !== "Character" && contact.name !== name) {
+      contact.name = name;
       stateChanged = true;
     }
     if (characterPresentation.avatarUrl && contact.sourceAvatarUrl !== characterPresentation.avatarUrl) {
@@ -39779,7 +39853,7 @@ async function loadState(chatId, characterId, userId) {
     }
     for (const contact of state.contacts) {
       const source = contact.source;
-      const profile = source.kind === "character" ? profiles.find((entry) => entry.kind === "character" && entry.sourceId === source.characterId) : undefined;
+      const profile = source.kind === "character" ? profiles.find((entry) => entry.kind === "character" && entry.sourceId === cardPersonId(source.characterId, source.member)) : undefined;
       if (profile) {
         Object.assign(contact, applyIdentityProfile(contact, profile));
         stateChanged = true;
@@ -40391,7 +40465,7 @@ async function resolveContext(input, userId) {
 }
 function sourceMatches(contact, kind, sourceId, itemId = "") {
   if (kind === "character")
-    return contact.source.kind === "character" && contact.source.characterId === sourceId;
+    return contact.source.kind === "character" && cardPersonId(contact.source.characterId, contact.source.member) === sourceId;
   if (kind === "council")
     return contact.source.kind === "council" && (contact.source.memberId === sourceId || Boolean(itemId && contact.source.itemId === itemId) || contact.source.itemId === sourceId);
   return false;
@@ -40402,20 +40476,20 @@ async function listContactSources(state, userId) {
     try {
       const listed = await spindle.characters.list({ limit: 200, offset: 0, userId });
       for (const character of Array.isArray(listed?.data) ? listed.data : []) {
-        const sourceId = text9(character?.id, 180);
-        const name = text9(character?.name, 120);
-        if (!sourceId || !name)
+        const card = { id: text9(character?.id, 180), name: text9(character?.name, 120), description: text9(character?.description, 40000) };
+        if (!card.id || !card.name)
           continue;
-        options.push({
-          kind: "character",
-          sourceId,
-          name,
-          role: "Character",
-          description: text9(character?.description, 600),
-          avatarUrl: text9(character?.avatar_url ?? character?.avatarUrl, 2000),
-          accent: text9(character?.color ?? character?.accent ?? character?.metadata?.color, 20),
-          importedContactId: state.contacts.find((entry) => sourceMatches(entry, "character", sourceId))?.id
-        });
+        for (const { id: sourceId, name, bio } of cardPeople(card))
+          options.push({
+            kind: "character",
+            sourceId,
+            name,
+            role: "Character",
+            description: text9(bio, 600),
+            avatarUrl: text9(character?.avatar_url ?? character?.avatarUrl, 2000),
+            accent: text9(character?.color ?? character?.accent ?? character?.metadata?.color, 20),
+            importedContactId: state.contacts.find((entry) => sourceMatches(entry, "character", sourceId))?.id
+          });
       }
     } catch {}
   }
@@ -40512,10 +40586,12 @@ async function resolveContactProfile(contact, userId) {
     const character = await spindle.characters.get(contact.source.characterId, userId).catch(() => null);
     if (!character)
       throw new Error(`The linked character for ${contact.name} is unavailable. Re-link or remove this contact.`);
+    const { member } = contact.source, sheet = text9(character.description, 40000);
+    const members = member ? castMembers(text9(character.name, 120), sheet) : [];
     return {
-      name: text9(character.name, 120) || contact.name,
+      name: member || text9(character.name, 120) || contact.name,
       role: contact.role,
-      description: text9(character.description, 8000),
+      description: text9(member && members.includes(member) ? castSheet(sheet, members, member) : sheet, 8000),
       personality: text9(character.personality, 4000),
       behavior: text9(character.scenario ?? character.mes_example, 3000),
       source: `character:${contact.source.characterId}`
@@ -40966,7 +41042,7 @@ async function requestRelayContinuation(chatId, characterId, relayId, userId) {
 }
 function contactFromSource(option) {
   const createdAt = nowIso();
-  const source = option.kind === "character" ? { kind: "character", characterId: option.sourceId } : { kind: "council", memberId: option.sourceId, itemId: option.itemId || "" };
+  const source = option.kind === "character" ? { kind: "character", ...parseCardPersonId(option.sourceId) } : { kind: "council", memberId: option.sourceId, itemId: option.itemId || "" };
   return {
     id: id("contact"),
     name: option.name,
@@ -41373,7 +41449,7 @@ async function observeBackgroundTimers(context, userId) {
   await Promise.all([observeSocialTimers(context, userId), observeAmbientTimer(context, userId)]);
 }
 async function socialKnownContext(state, account, owner, audience, userId, app) {
-  const contact = state.contacts.find((entry) => account.actorId && entry.id === account.actorId || account.cardId && entry.source.kind === "character" && entry.source.characterId === account.cardId || account.bankId && entry.source.kind === "npc" && entry.source.bankId === account.bankId) || state.contacts.find((entry) => state.discoveredActors?.some((actor) => actor.id === account.actorId && actor.promotedContactId === entry.id));
+  const contact = state.contacts.find((entry) => account.actorId && entry.id === account.actorId || account.cardId && entry.source.kind === "character" && cardPersonId(entry.source.characterId, entry.source.member) === account.cardId || account.bankId && entry.source.kind === "npc" && entry.source.bankId === account.bankId) || state.contacts.find((entry) => state.discoveredActors?.some((actor) => actor.id === account.actorId && actor.promotedContactId === entry.id));
   let profile;
   if (account.bankId && !account.bankId.startsWith("actor:")) {
     const entry = (await loadNpcBank(userId)).entries.find((entry) => entry.id === account.bankId);
@@ -41400,13 +41476,14 @@ async function socialKnownContext(state, account, owner, audience, userId, app) 
         textingStyle: contact.phoneProfile?.textingStyle
       };
   } else if (account.cardId && spindle.permissions.has("characters")) {
-    const card = await spindle.characters.get(account.cardId, userId).catch(() => null);
-    if (card)
+    const card = await spindle.characters.get(parseCardPersonId(account.cardId).characterId, userId).catch(() => null);
+    const person = card && cardPeople({ id: text9(card.id, 180), name: text9(card.name, 120), description: text9(card.description, 40000) }).find((entry) => entry.id === account.cardId);
+    if (person)
       profile = {
         id: account.cardId,
         kind: "character",
-        name: text9(card.name, 120),
-        identityBrief: text9(card.description, 6000),
+        name: person.name,
+        identityBrief: text9(person.sheet, 6000),
         personality: text9(card.personality, 2000)
       };
   }
@@ -41459,7 +41536,8 @@ async function socialFeedGuests(state, app, owner, userId) {
       const image = await spindle.images.get(card.image_id, { specificity: "sm", userId }).catch(() => null);
       avatarUrl = image?.url || "";
     }
-    friends.push({ id: card.id, kind: "character", name: card.name, role: card.description.slice(0, 400), personality: card.personality.slice(0, 500), avatarUrl });
+    for (const person of cardPeople(card))
+      friends.push({ id: person.id, kind: "character", name: person.name, role: person.sheet.slice(0, 400), personality: card.personality.slice(0, 500), avatarUrl });
   }
   return friends;
 }
@@ -45656,7 +45734,7 @@ async function handleFrontend(payload, userId) {
           if (!option)
             throw new Error("That Character or Council source is no longer available.");
           if (option.kind === "character" && (!option.avatarUrl || !option.accent)) {
-            const presentation = await characterPresentationFor(option.sourceId, userId);
+            const presentation = await characterPresentationFor(parseCardPersonId(option.sourceId).characterId, userId);
             option = { ...option, avatarUrl: presentation.avatarUrl || option.avatarUrl, accent: presentation.accent || option.accent };
           }
           let imported = contactFromSource(option);
@@ -46083,7 +46161,7 @@ async function handleFrontend(payload, userId) {
         if (kind === "character" && !contact)
           throw new Error("Choose a character contact to save its profile.");
         let value = kind === "persona" ? state.pocketPersona : contact;
-        const sourceId = kind === "persona" ? state.pocketPersona.linkedPersonaId || (await resolveActivePocketPersona(userId))?.linkedPersonaId || "" : contact.source.kind === "character" ? contact.source.characterId : "";
+        const sourceId = kind === "persona" ? state.pocketPersona.linkedPersonaId || (await resolveActivePocketPersona(userId))?.linkedPersonaId || "" : contact.source.kind === "character" ? cardPersonId(contact.source.characterId, contact.source.member) : "";
         if (isRecord2(payload.profile)) {
           const draft = normalizeIdentityProfiles({ version: 1, entries: [{ ...payload.profile, id: "draft", kind, sourceId, updatedAt: nowIso() }] }).entries[0];
           if (!draft)

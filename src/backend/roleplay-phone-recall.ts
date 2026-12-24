@@ -1,4 +1,5 @@
 import type { PhoneState } from '../types.js'
+import { parseCardPersonId } from '../domain/cast.js'
 import { conversationDeviceActorIds, messageSenderActorId, pocketPersonaActorId } from '../domain/device.js'
 import { resolvePocketActor } from '../domain/actors.js'
 import { messageHistoryContextLabel } from '../domain/message-continuity.js'
@@ -12,7 +13,7 @@ export function roleplayPhoneRecall(state: PhoneState, maxChars = 3_200): string
   if (!state.characterId || state.characterId === '_none') return ''
   const contacts = state.contacts.filter(contact => contact.source.kind === 'character' && contact.source.characterId === state.characterId)
   const ids = new Set([state.characterId, `card:${state.characterId}`, ...contacts.map(contact => contact.id)])
-  const actorName = contacts[0]?.name || state.characterName || 'Active character'
+  const actorName = contacts.map(contact => contact.name).join(', ') || state.characterName || 'Active character'
   const personaId = pocketPersonaActorId(state)
   const nameFor = (actorId: string) => resolvePocketActor(state, actorId)?.name || (actorId === personaId ? state.pocketPersona.displayName : actorId)
   const rows: Array<{ id: string; at: string; channel: string; speaker: string; text: string; stamp?: string }> = []
@@ -34,7 +35,7 @@ export function roleplayPhoneRecall(state: PhoneState, maxChars = 3_200): string
     }
   }
   for (const thread of state.social?.dmThreads || []) {
-    const accountIsActor = Boolean((thread.account.cardId === state.characterId) || (thread.account.actorId && ids.has(thread.account.actorId)))
+    const accountIsActor = Boolean((thread.account.cardId && parseCardPersonId(thread.account.cardId).characterId === state.characterId) || (thread.account.actorId && ids.has(thread.account.actorId)))
     if (!accountIsActor && !ids.has(thread.owner)) continue
     const ownerName = nameFor(thread.owner)
     const channel = `${socialDirectApp(thread)} private DM with ${ownerName}, ${thread.account.name}`

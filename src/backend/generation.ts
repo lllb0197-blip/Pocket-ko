@@ -1,6 +1,6 @@
 import { normalizeAuthoringPolicy } from '../domain/authoring-policy.js'
 import { GenerationOutputLimitError, normalizeConnectionTokenLimits, outputLimitReached } from '../domain/generation-output.js'
-import { pocketReasoning } from '../domain/reasoning.js'
+import { pocketReasoning, reasoningOff } from '../domain/reasoning.js'
 import type { DevicePreferences, PocketConnectionSummary, PocketGenerationInfo, PocketGenerationRun } from '../types.js'
 
 import { normalizeSamplerOverrides } from '../domain/samplers.js'
@@ -97,6 +97,7 @@ export async function runPocketGeneration(
       request.parameters = { ...(request.parameters || {}), max_tokens: task === 'continuity-seed' ? 2_000 : 700 }
       request.reasoning = { source: 'off' }
     }
+    if ((request.reasoning as { source?: string } | undefined)?.source === 'off') request.reasoning = reasoningOff(run.provider, run.model)
     const tokenLimit = continuityTask ? undefined : normalizeConnectionTokenLimits(preferences.generationConnectionMaxTokens)[info.effective.id]
     if (tokenLimit) request.parameters = { ...(request.parameters || {}), max_tokens: tokenLimit }
     let result: any

@@ -15,6 +15,13 @@ export function normalizeReasoningEffort(value: unknown): NonNullable<DevicePref
   return POCKET_REASONING_OPTIONS.some(([key]) => key === value) ? value as NonNullable<DevicePreferences['reasoningEffort']> : 'off'
 }
 
+/** Lumiverse drops the reasoning field for OpenRouter when it is "off", so the model falls back to its own default (DeepSeek: high). */
+export function reasoningOff(provider: string, model: string) {
+  // shortcut: known model families only; add one when another OpenRouter model overthinks with reasoning off.
+  const effort = provider !== 'openrouter' ? '' : /^deepseek\//.test(model) ? 'none' : /^google\/gemini/.test(model) ? 'low' : ''
+  return effort ? { source: 'custom' as const, apiReasoning: true, effort } : { source: 'off' as const }
+}
+
 export function pocketReasoning(value: unknown) {
   const effort = normalizeReasoningEffort(value)
   return effort === 'off' || effort === 'inherit'

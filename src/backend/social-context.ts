@@ -1,3 +1,4 @@
+import { cardPersonId } from '../domain/cast.js'
 import type { PhoneState, PocketContact } from '../types.js'
 import type { SocialAccount, SocialGuestCard } from '../domain/social.js'
 import { socialDirectApp, type SocialDirectMessage, type SocialDirectThread, type SocialDmApp } from '../domain/social-dms.js'
@@ -42,7 +43,7 @@ function knownIdentity(state: PhoneState, account: SocialAccount, profile?: Soci
   }
   bindActor(account.actorId); bindActor(profile?.actorId)
   contact ||= contacts.find(contact => (account.bankId && contact.source?.kind === 'npc' && contact.source.bankId === account.bankId)
-    || (account.cardId && contact.source?.kind === 'character' && contact.source.characterId === account.cardId))
+    || (account.cardId && contact.source?.kind === 'character' && cardPersonId(contact.source.characterId, contact.source.member) === account.cardId))
   if (contact) {
     for (const id of socialContactMemoryIds(contact)) ids.add(id)
     for (const actor of discovered) if (actor.promotedContactId === contact.id) ids.add(actor.id)

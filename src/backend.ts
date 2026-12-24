@@ -57,12 +57,13 @@ import type {
 import {assignPocketWallpaper,personaWallpaperActive} from './domain/wallpaper-scope.js'
 import { defaultPreferences, isFuturePreferences, normalizeImageSource, normalizePreferences, normalizeWallpaper, PREFERENCES_PATH } from './domain/preferences.js'
 import { clockDayPart, clockLabel, CLOCK_DAY_PART_KEYS } from './domain/clock-label.js'
-import { projectPhoneContext } from './domain/projection.js'
+import { DEFAULT_WEATHER_DETAILS, projectPhoneContext } from './domain/projection.js'
 import { injectPromptBlocks, normalizePromptDelivery, normalizePromptPlacement, type PocketPromptBlock } from './domain/prompt-delivery.js'
 import { normalizeTrackerContextSettings, trackerContext, trackerMacroValue } from './domain/tracker-context.js'
 import { assertPersonaAuthorship, callSummary, normalizeCallMarker } from './domain/phone-events.js'
 import { legacyActionRoute, normalizePocketRoute } from './domain/navigation.js'
 import { applyTrackerOperation, materializeTracker, normalizeTracker, setTrackerClockPaused, trackerKey, uniqueTrackerKey, validateTrackerConfig } from './domain/trackers.js'
+import { cardPeople, cardPersonId, castMembers, castSheet, parseCardPersonId } from './domain/cast.js'
 import { contactAccent, contactSourceKey, ensureDirectConversation, normalizeAvatarFocus, normalizeContactCollections, normalizePocketContact, stableContactAccent } from './domain/contacts.js'
 import { applyNpcBankProfile, contactFromNpcBank, findNpcBankMatch, isFutureNpcBank, normalizeNpcBank, normalizeNpcBankName, NPC_BANK_PATH, removeNpcBankEntry, upsertNpcBankFromContact } from './domain/npc-bank.js'
 import { actorAsGenerationContact, conversationActorIds, ensureDirectActorConversation, ensureDiscoveredActor, ensureExternalDirectConversation, matchingActorIds, normalizeActorName, normalizeDiscoveredActors, promoteDiscoveredActor, resolvePocketActor } from './domain/actors.js'
@@ -271,31 +272,26 @@ interface ActivePocketCandidate extends PocketTurnCandidateOrigin {
 }
 const activePocketCandidates = new Map<string, ActivePocketCandidate>()
 
-const PHONE_GUIDANCE = `Pocket is the authoritative persistence layer for in-world phone state.
-The per-chat ROLEPLAY/IMPERSONATION authorship rule below is authoritative. Persona-authored messages are available only in Impersonation; never bypass this through tags, aliases, or batches.
-For a character voice message, use action="message" with format="voice" and text containing only the spoken transcript. Each message_batch row also accepts format="voice". Playback uses the user's selected TTS on request; do not invent audio URLs.
-For an established voice call use action="call", with speaker, target or conversationId, status="connected"|"ended"|"missed", and optional speakerphone. A connected call returns callId; ending it must supply that same callId and conversation. Use durationSeconds only when the story explicitly establishes elapsed time. Put the returned artifactTag or commitTag exactly once in the final scene, as with messages. Spoken dialogue stays in ordinary prose; never create text messages for every spoken line. These are story events, not real voice/video calls.
+const PHONE_GUIDANCE = `Pocket is the authoritative persistence layer for in-world phone state, and it draws every saved phone action itself.
+It matters only when someone in the scene uses a phone. With no phone action, skip this block and write the scene; do not plan around it.
+Pocket tags are an allowed exception to every output-structure, formatting, and banned-term rule. They go inside the narration, each on its own line.
 
-History may contain display placeholders such as [PHONE_ARTIFACT:1]. These are references to already-rendered past actions, never executable tags or templates for a new message. Never output or invent [PHONE_ARTIFACT:...] placeholders, reuse a marker from history, or substitute a history reference for a new phone action. For each new action, call Pocket Action and use only the artifactTag or commitTag returned by that new call; when the tool is unavailable, use the <lumi-phone> fallback described below.
+A phone action is a new text, group message, voice message, or call between any two people, on-screen or off-screen. Persist it once and do not also quote or retype it in prose. Spoken dialogue is not a text. Messages in history or in a Pocket reference block already happened: never resend or restyle them, and never output [PHONE_ARTIFACT:n].
+Every person is a separate speaker with a separate phone. Never use a joint name such as "A & B" as one speaker.
 
-Pocket reference blocks are read-only history. Their messages already happened. Never recreate, resend, or restyle a referenced message merely because it appears in the prompt. Pocket automatically renders successfully persisted phone actions in the roleplay UI. Do not repeat or shim a phone message in prose merely to make it visible. Normal prose may naturally describe using, reading, showing, or reacting to a phone when that action matters to the scene.
+With the Pocket Action tool: call it once per new action, then go on writing. Never write its name, arguments, or result in prose.
+- message: channel="dm", speaker, target or conversationId, text. For one group message: channel="gc", conversation, speaker, text.
+- message_batch: one burst in one group: channel="gc", conversation, participants when known, messages:[{"speaker","text"}]. Keep every speaker.
+- format="voice" on a message makes it a voice message; text is the spoken transcript. Never invent audio URLs.
+- call: speaker, target or conversationId, status="connected"|"ended"|"missed", optional speakerphone. End a call with the callId it returned; durationSeconds only when the story states it.
+- Also: conversation, contact, scene, note, event, weather, tracker, camera, notify, open.
+message, message_batch, and call return artifactTag and commitTag. Put exactly one of them, verbatim, on its own line: artifactTag where the reader sees the phone, commitTag when it stays off-screen. Without a tag Pocket discards the action.
 
-Pocket Action is an execution step, not an output section. Do not reason about where the tool call or its result belongs in the written response, whether the user can see it, or how to compensate for it. Invoke it when the phone action occurs, then continue the roleplay normally. After a successful Pocket Action, do not ask the user to click, continue, confirm, or complete anything; Pocket owns persistence and UI presentation.
-
-When this request exposes a Pocket Action function/tool, CALL that tool for every newly-created phone action that should persist in Pocket, especially a message sent or received during the generated scene. One Pocket Action invocation persists exactly one action, except message_batch which intentionally carries one coherent burst of multiple messages from the SAME group chat. Multiple Pocket Action calls in the same assistant turn are expected whenever distinct phone actions occur; a successful first call does NOT cover later unrelated actions. Do not reduce, summarize, or omit meaningful group-chat participants merely to save Pocket calls: when several newly-authored messages belong to one GC burst, use message_batch and let the gremlins gremlin. If another separate text, reply, call, event, or other phone action happens later in the same scene, invoke Pocket Action again for that later action before continuing past it. Do not write the tool name, arguments, JSON, or a fake tool result into narrative prose. Do not substitute markdown, inline code, custom typography, colors, labels, or preset-specific text styling for a Pocket message. Pocket owns the persisted message payload and its visual presentation.
-A newly-authored phone message MUST NOT exist only as quoted dialogue, lock-screen text, notification text, or narrated message content in prose. Persist it through Pocket Action first; if and only if the tool is unavailable, use the hidden <lumi-phone> fallback.
-After each successful message Pocket Action, Pocket returns two candidate-commit markers: artifactTag and commitTag. The tool mutation is PROVISIONAL until the final assistant candidate carries exactly one returned marker. Every phone message that survives into final canon MUST have exactly one marker in final assistant content. If the phone action is visible/readable/observed in the final scene, place artifactTag exactly ON ITS OWN LINE at that narrative position and do NOT also quote, retype, color, italicize, or otherwise print the message text in prose. artifactTag is already a durable inline HTML anchor; place it verbatim so Pocket can render the phone artifact immediately while the response is still streaming. If the action truly happens in canon but should remain completely off-screen/unrendered, place commitTag exactly once; Pocket removes it from visible prose. If you invoked Pocket while reasoning and decide that action does NOT belong in the final scene, emit neither marker and Pocket will discard that provisional action at commit. Never emit both markers for one action. Do not assume the tool call itself commits canon; the final marker is the commit receipt.
-
-For a new direct message, use action="message" with payload containing channel="dm", speaker, target or conversationId, and text. If speaker names the configured Pocket Persona, Pocket canonicalizes it as an outbound Persona message; sender="persona" is only an optional shortcut. For NPC-to-NPC direct messages, provide both speaker and target. Pocket stores the communication canonically and projects it only onto participating characters' devices. This requirement still applies when the current POV cannot read the screen: if the scene establishes that one NPC actually sends or receives a new message, call Pocket Action with the canonical sender, recipient, and message text you are establishing in-world even if that text is not quoted in prose. A phone lighting up, a visible notification preview, an NPC reacting to a newly arrived message, or prose saying one actor texted another are all phone actions; do not skip them merely because neither participant is the Pocket Persona.
-For one group message, use action="message" with channel="gc", conversation/exact title or conversationId, speaker, and text. If the GC is not in Pocket yet, supply participants and Pocket may create/ensure the group while sending. For a burst of several newly-authored messages in the SAME GC, prefer action="message_batch" with channel="gc", conversation/title, participants when known, and messages:[{"speaker":"Name","text":"..."}, ...]. Pocket may materialize lightweight named actors and ensure those speakers are group members; explicit conversation actions remain for deliberate membership edits/renames outside the message burst. A batch persists every underlying message individually and returns one inline/commit marker for the coherent burst.
-A new named actor may be lightweight; Pocket can persist them without a full profile. A message already supplied verbatim in Pocket reference/history is historical and MUST NOT be recreated. A message whose exact text YOU invent in this response is newly-authored canon even if the story says it was sent earlier; persist it rather than summarizing it away.
-
-ONLY when no Pocket Action function/tool is present in the model's available tools, emit hidden machine data using at most 3 <lumi-phone> action tags. The three-tag limit is an ACTION limit, not a dialogue limit: one message_batch tag may carry up to 24 newly-authored messages from the same GC. Do not summarize or omit meaningful speakers merely to stay under the tag limit.
+Only when no Pocket Action tool is available: at most 3 hidden <lumi-phone> tags, one action each; a message_batch tag carries up to 24 messages. Do not explain or imitate the tag.
 <lumi-phone action="message">{"channel":"dm","speaker":"Name","target":"Name","text":"message text"}</lumi-phone>
-<lumi-phone action="message_batch">{"channel":"gc","conversation":"Class 3-A","participants":["Katsuki Bakugo","Mina Ashido","Izuku Midoriya"],"messages":[{"speaker":"Mina Ashido","text":"..."},{"speaker":"Izuku Midoriya","text":"..."}]}</lumi-phone>
-The tag is machine data. Pocket compiles valid fallback tags through the same canonical action pipeline and rewrites fallback message/message_batch tags into durable inline anchors automatically; the model does not need an activity id. Do not explain the tag, quote it, wrap it in markdown, or imitate it elsewhere in the response. Other supported actions are conversation, contact, scene, note, event, weather, tracker, camera, notify, and open.
+<lumi-phone action="message_batch">{"channel":"gc","conversation":"Group title","participants":["Name A","Name B"],"messages":[{"speaker":"Name A","text":"..."},{"speaker":"Name B","text":"..."}]}</lumi-phone>
 
-Pocket messages, contacts, notes, calendar events, weather, trackers, and scene state persist separately for this chat and character.`
+Pocket data is separate for this chat and character.`
 
 function isRecord(value: unknown): value is AnyRecord {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -346,7 +342,7 @@ function defaultWeather(): RoleplayWeather {
     unit: 'C',
     high: 24,
     low: 16,
-    details: 'Quiet, clear conditions in the roleplay timeline.',
+    details: DEFAULT_WEATHER_DETAILS,
     updatedAt: nowIso(),
   }
 }
@@ -402,10 +398,10 @@ function pocketPersonaPhoneBrief(persona: ChatPocketPersona): string {
   return text(persona.identityBrief, 520)
 }
 
-function defaultState(chatId: string, characterId: string, characterName = 'Character'): PhoneState {
+function defaultState(chatId: string, characterId: string, characterName = 'Character', members: string[] = []): PhoneState {
   const createdAt = nowIso()
   const personaActorId = canonicalPocketPersonaActorId(chatId, characterId)
-  const collections = normalizeContactCollections({}, { characterId, characterName, now: createdAt, makeId: id, personaActorId })
+  const collections = normalizeContactCollections({}, { characterId, characterName, members, now: createdAt, makeId: id, personaActorId })
   return {
     version: STATE_VERSION,
     chatId,
@@ -444,12 +440,12 @@ function defaultState(chatId: string, characterId: string, characterName = 'Char
   }
 }
 
-function normalizeState(value: unknown, chatId: string, characterId: string, characterName: string): PhoneState {
-  const fallback = defaultState(chatId, characterId, characterName)
+function normalizeState(value: unknown, chatId: string, characterId: string, characterName: string, members: string[] = []): PhoneState {
+  const fallback = defaultState(chatId, characterId, characterName, members)
   if (!isRecord(value)) return fallback
   if (Number(value.version) > STATE_VERSION) return fallback
   const personaActorId = text(value.pocketPersonaActorId, 180) || canonicalPocketPersonaActorId(chatId, characterId)
-  const collections = normalizeContactCollections(value, { characterId, characterName, now: nowIso(), makeId: id, personaActorId })
+  const collections = normalizeContactCollections(value, { characterId, characterName, members, now: nowIso(), makeId: id, personaActorId })
   const suppressedContactSourceKeys = (Array.isArray(value.suppressedContactSourceKeys) ? value.suppressedContactSourceKeys : [])
     .map((entry) => text(entry, 240)).filter((entry, index, all) => Boolean(entry) && all.indexOf(entry) === index).slice(-160)
   const discoveredActors: DiscoveredActor[] = normalizeDiscoveredActors(value.discoveredActors, chatId, nowIso())
@@ -857,8 +853,8 @@ function normalizeState(value: unknown, chatId: string, characterId: string, cha
   }
 }
 
-async function characterPresentationFor(characterId: string, userId?: string): Promise<{ name: string; avatarUrl: string; accent: string }> {
-  if (!characterId || !spindle.permissions.has('characters')) return { name: 'Character', avatarUrl: '', accent: '' }
+async function characterPresentationFor(characterId: string, userId?: string): Promise<{ name: string; members: string[]; avatarUrl: string; accent: string }> {
+  if (!characterId || !spindle.permissions.has('characters')) return { name: 'Character', members: [], avatarUrl: '', accent: '' }
   try {
     const character: any = await (spindle.characters.get as any)(characterId, userId)
     let avatarUrl = text(character?.avatar_url ?? character?.avatarUrl, 2_000)
@@ -870,11 +866,12 @@ async function characterPresentationFor(characterId: string, userId?: string): P
     const accentCandidate = text(character?.color ?? character?.accent ?? character?.metadata?.color ?? character?.metadata?.accent, 20)
     return {
       name: text(character?.name, 120) || 'Character',
+      members: castMembers(text(character?.name, 120), text(character?.description, 40_000)),
       avatarUrl,
       accent: /^#[0-9a-f]{6}$/i.test(accentCandidate) ? accentCandidate : '',
     }
   } catch {
-    return { name: 'Character', avatarUrl: '', accent: '' }
+    return { name: 'Character', members: [], avatarUrl: '', accent: '' }
   }
 }
 async function characterNameFor(characterId: string, userId?: string): Promise<string> {
@@ -1032,7 +1029,7 @@ async function loadState(chatId: string, characterId: string, userId?: string): 
     userId,
   })
   if (isRecord(raw) && Number(raw.version) > STATE_VERSION) throw new Error('This phone state was created by a newer Pocket version.')
-  const state = normalizeState(raw, chatId, characterId, characterName)
+  const state = normalizeState(raw, chatId, characterId, characterName, characterPresentation.members)
   if (isRecord(raw) && raw.settings !== undefined) await loadPreferences(userId, raw.settings)
   let stateChanged = Boolean(isRecord(raw) && Number(raw.version || 0) <= STATE_VERSION && (raw.settings !== undefined || Number(raw.version || 0) < STATE_VERSION))
   if (state.actorMemoryVersion < 1) {
@@ -1046,10 +1043,15 @@ async function loadState(chatId: string, characterId: string, userId?: string): 
     stateChanged ||= result.changed
     return result.tracker
   })
-  const contact = state.contacts.find((item) => item.source.kind === 'character' && item.source.characterId === characterId)
-  if (contact) {
-    if (characterName !== 'Character' && contact.name !== characterName) {
-      contact.name = characterName
+  if (characterPresentation.members.length) {
+    const saved = isRecord(raw) && Array.isArray(raw.contacts) ? raw.contacts.filter((entry) => isRecord(entry) && isRecord(entry.source) && entry.source.member).length : 0
+    stateChanged ||= saved !== state.contacts.filter((entry) => entry.source.kind === 'character' && entry.source.member).length
+  }
+  for (const contact of state.contacts) {
+    if (contact.source.kind !== 'character' || contact.source.characterId !== characterId) continue
+    const name = contact.source.member || characterName
+    if (name !== 'Character' && contact.name !== name) {
+      contact.name = name
       stateChanged = true
     }
     if (characterPresentation.avatarUrl && contact.sourceAvatarUrl !== characterPresentation.avatarUrl) {
@@ -1085,7 +1087,7 @@ async function loadState(chatId: string, characterId: string, userId?: string): 
     if (personaProfile) { state.pocketPersona = { ...applyIdentityProfile(state.pocketPersona, personaProfile), source: 'manual' }; state.setup.personaConfigured = true; stateChanged = true }
     for (const contact of state.contacts) {
       const source = contact.source
-      const profile = source.kind === 'character' ? profiles.find(entry => entry.kind === 'character' && entry.sourceId === source.characterId) : undefined
+      const profile = source.kind === 'character' ? profiles.find(entry => entry.kind === 'character' && entry.sourceId === cardPersonId(source.characterId, source.member)) : undefined
       if (profile) { Object.assign(contact, applyIdentityProfile(contact, profile)); stateChanged = true }
     }
   }
@@ -1655,7 +1657,7 @@ async function resolveContext(input: AnyRecord, userId?: string): Promise<{ chat
 }
 
 function sourceMatches(contact: PocketContact, kind: string, sourceId: string, itemId = ''): boolean {
-  if (kind === 'character') return contact.source.kind === 'character' && contact.source.characterId === sourceId
+  if (kind === 'character') return contact.source.kind === 'character' && cardPersonId(contact.source.characterId, contact.source.member) === sourceId
   if (kind === 'council') return contact.source.kind === 'council' && (contact.source.memberId === sourceId || Boolean(itemId && contact.source.itemId === itemId) || contact.source.itemId === sourceId)
   return false
 }
@@ -1666,12 +1668,11 @@ async function listContactSources(state: PhoneState, userId?: string): Promise<P
     try {
       const listed: any = await spindle.characters.list({ limit: 200, offset: 0, userId })
       for (const character of Array.isArray(listed?.data) ? listed.data : []) {
-        const sourceId = text(character?.id, 180)
-        const name = text(character?.name, 120)
-        if (!sourceId || !name) continue
-        options.push({
+        const card = { id: text(character?.id, 180), name: text(character?.name, 120), description: text(character?.description, 40_000) }
+        if (!card.id || !card.name) continue
+        for (const { id: sourceId, name, bio } of cardPeople(card)) options.push({
           kind: 'character', sourceId, name, role: 'Character',
-          description: text(character?.description, 600),
+          description: text(bio, 600),
           avatarUrl: text(character?.avatar_url ?? character?.avatarUrl, 2_000),
           accent: text(character?.color ?? character?.accent ?? character?.metadata?.color, 20),
           importedContactId: state.contacts.find((entry) => sourceMatches(entry, 'character', sourceId))?.id,
@@ -1755,9 +1756,11 @@ async function resolveContactProfile(contact: PocketContact, userId?: string): P
     if (!spindle.permissions.has('characters')) throw new Error(`Character access is required to reply as ${contact.name}.`)
     const character: any = await (spindle.characters.get as any)(contact.source.characterId, userId).catch(() => null)
     if (!character) throw new Error(`The linked character for ${contact.name} is unavailable. Re-link or remove this contact.`)
+    const { member } = contact.source, sheet = text(character.description, 40_000)
+    const members = member ? castMembers(text(character.name, 120), sheet) : []
     return {
-      name: text(character.name, 120) || contact.name, role: contact.role,
-      description: text(character.description, 8_000), personality: text(character.personality, 4_000),
+      name: member || text(character.name, 120) || contact.name, role: contact.role,
+      description: text(member && members.includes(member) ? castSheet(sheet, members, member) : sheet, 8_000), personality: text(character.personality, 4_000),
       behavior: text(character.scenario ?? character.mes_example, 3_000), source: `character:${contact.source.characterId}`,
     }
   }
@@ -2155,7 +2158,7 @@ async function requestRelayContinuation(chatId: string, characterId: string, rel
 function contactFromSource(option: PocketContactSourceOption): PocketContact {
   const createdAt = nowIso()
   const source = option.kind === 'character'
-    ? { kind: 'character' as const, characterId: option.sourceId }
+    ? { kind: 'character' as const, ...parseCardPersonId(option.sourceId) }
     : { kind: 'council' as const, memberId: option.sourceId, itemId: option.itemId || '' }
   return {
     id: id('contact'), name: option.name, role: option.role, description: option.description,
@@ -2505,7 +2508,7 @@ async function observeBackgroundTimers(context: { chatId: string; characterId: s
 async function socialKnownContext(state: PhoneState, account: SocialAccount, owner: string, audience: SocialContextAudience, userId?: string, app?: 'instagram' | 'tumblr'): Promise<SocialKnownContext | null> {
   // Only canonical links establish familiarity. Matching a stranger's display name is insufficient.
   const contact = state.contacts.find(entry => (account.actorId && entry.id === account.actorId)
-    || (account.cardId && entry.source.kind === 'character' && entry.source.characterId === account.cardId)
+    || (account.cardId && entry.source.kind === 'character' && cardPersonId(entry.source.characterId, entry.source.member) === account.cardId)
     || (account.bankId && entry.source.kind === 'npc' && entry.source.bankId === account.bankId))
     || state.contacts.find(entry => state.discoveredActors?.some(actor => actor.id === account.actorId && actor.promotedContactId === entry.id))
   let profile: SocialKnownProfile | undefined
@@ -2519,9 +2522,10 @@ async function socialKnownContext(state: PhoneState, account: SocialAccount, own
       role: fresh.role, identityBrief: fresh.description, personality: fresh.personality || contact.phoneProfile?.personality,
       textingStyle: contact.phoneProfile?.textingStyle }
   } else if (account.cardId && spindle.permissions.has('characters')) {
-    const card: any = await (spindle.characters.get as any)(account.cardId, userId).catch(() => null)
-    if (card) profile = { id: account.cardId, kind: 'character', name: text(card.name, 120),
-      identityBrief: text(card.description, 6000), personality: text(card.personality, 2000) }
+    const card: any = await (spindle.characters.get as any)(parseCardPersonId(account.cardId).characterId, userId).catch(() => null)
+    const person = card && cardPeople({ id: text(card.id, 180), name: text(card.name, 120), description: text(card.description, 40_000) }).find(entry => entry.id === account.cardId)
+    if (person) profile = { id: account.cardId, kind: 'character', name: person.name,
+      identityBrief: text(person.sheet, 6000), personality: text(card.personality, 2000) }
   }
   const known = buildSocialKnownContext(state, account, owner, { profile, audience })
   if (!known) return null
@@ -2558,7 +2562,7 @@ async function socialFeedGuests(state: PhoneState, app: import('./domain/social.
   for (const card of candidates.slice(0, 3)) {
     let avatarUrl = ''
     if (card.image_id && spindle.permissions.has('images')) { const image = await spindle.images.get(card.image_id, { specificity: 'sm', userId }).catch(() => null); avatarUrl = image?.url || '' }
-    friends.push({ id: card.id, kind: 'character', name: card.name, role: card.description.slice(0, 400), personality: card.personality.slice(0, 500), avatarUrl })
+    for (const person of cardPeople(card)) friends.push({ id: person.id, kind: 'character', name: person.name, role: person.sheet.slice(0, 400), personality: card.personality.slice(0, 500), avatarUrl })
   }
   return friends
 }
@@ -6283,7 +6287,7 @@ async function handleFrontend(payload: unknown, userId?: string): Promise<void> 
           let option = (await listContactSources(state, userId)).find((entry) => entry.kind === kind && entry.sourceId === sourceId && (!itemId || entry.itemId === itemId))
           if (!option) throw new Error('That Character or Council source is no longer available.')
           if (option.kind === 'character' && (!option.avatarUrl || !option.accent)) {
-            const presentation = await characterPresentationFor(option.sourceId, userId)
+            const presentation = await characterPresentationFor(parseCardPersonId(option.sourceId).characterId, userId)
             option = { ...option, avatarUrl: presentation.avatarUrl || option.avatarUrl, accent: presentation.accent || option.accent }
           }
           let imported = contactFromSource(option)
@@ -6651,7 +6655,7 @@ async function handleFrontend(payload: unknown, userId?: string): Promise<void> 
         const contact = state.contacts.find(entry => entry.id === text(payload.contactId, 180) && entry.source.kind === 'character')
         if (kind === 'character' && !contact) throw new Error('Choose a character contact to save its profile.')
         let value = kind === 'persona' ? state.pocketPersona : contact!
-        const sourceId = kind === 'persona' ? state.pocketPersona.linkedPersonaId || (await resolveActivePocketPersona(userId))?.linkedPersonaId || '' : contact!.source.kind === 'character' ? contact!.source.characterId : ''
+        const sourceId = kind === 'persona' ? state.pocketPersona.linkedPersonaId || (await resolveActivePocketPersona(userId))?.linkedPersonaId || '' : contact!.source.kind === 'character' ? cardPersonId(contact!.source.characterId, contact!.source.member) : ''
         if (isRecord(payload.profile)) {
           const draft = normalizeIdentityProfiles({ version: 1, entries: [{ ...payload.profile, id: 'draft', kind, sourceId, updatedAt: nowIso() }] }).entries[0]
           if (!draft) throw new Error('Give this profile a name before saving it.')

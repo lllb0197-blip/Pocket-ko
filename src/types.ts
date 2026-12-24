@@ -485,7 +485,7 @@ export interface PocketConversationTailSnapshot {
 }
 
 export type PocketContactSource =
-  | { kind: 'character'; characterId: string }
+  | { kind: 'character'; characterId: string; member?: string }
   | { kind: 'council'; memberId: string; itemId: string }
   | { kind: 'npc'; origin: 'manual' | 'generated' | 'scene' | 'discovered'; description: string; sceneKey?: string; discoveredActorId?: string; bankId?: string; lorebookEntryIds?: string[] }
 
