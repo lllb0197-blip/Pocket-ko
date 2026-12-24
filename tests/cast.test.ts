@@ -16,7 +16,8 @@ test('a joint card splits only when the sheet names everyone', () => {
 test('a member sheet has its own and shared sections, not the partner’s', () => {
   const text = castSheet(sheet, ['가온', '나래'], '나래')
   expect(text).toContain('cooks'); expect(text).toContain('roof'); expect(text).not.toContain('plays')
-  const people = cardPeople({ id: 'card', name: '가온 & 나래', description: sheet })
+  const people = cardPeople({ id: 'card', name: '가온 & 나래', description: sheet, personality: '## [Core · 가온]\nbets\n## [Core · 나래]\nfeeds\n## [Rules]\nboth' })
+  expect(people[1].personality).toBe('## [Core · 나래]\nfeeds\n## [Rules]\nboth')
   expect(people.map(person => person.bio)).toEqual(['plays', 'cooks'])
   expect(people.map(person => parseCardPersonId(person.id))).toEqual([{ characterId: 'card', member: '가온' }, { characterId: 'card', member: '나래' }])
 })

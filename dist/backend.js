@@ -29781,15 +29781,20 @@ function castMembers(name, sheet) {
   const names = [...new Set(name.split(/[&\uFF06/+\u00D7]|\band\b|,(?=.*[&\uFF06])/i).map((part) => part.trim()).filter(Boolean))];
   return names.length > 1 && names.length <= 6 && names.every((part) => sheet.includes(part)) ? names : [];
 }
-function castSheet(sheet, members, member) {
+function memberSections(sheet, members, member) {
   const others = members.filter((name) => name !== member);
   const sections = sheet.split(/\n(?=#{1,6} )/);
   const heading = (section) => section.startsWith("#") ? section.split(`
 `, 1)[0] : "";
   const mine = sections.filter((section) => heading(section).includes(member));
   const shared = sections.filter((section) => !mine.includes(section) && !others.some((name) => heading(section).includes(name)));
-  return [`This is ${member} alone. Someone else, with their own phone and account: ${others.join(", ")}. Never speak for them.`, ...mine, ...shared].join(`
+  return [...mine, ...shared].join(`
 `);
+}
+function castSheet(sheet, members, member) {
+  const others = members.filter((name) => name !== member);
+  return `This is ${member} alone. Someone else, with their own phone and account: ${others.join(", ")}. Never speak for them.
+${memberSections(sheet, members, member)}`;
 }
 function castBio(memberSheet) {
   return memberSheet.split(`
@@ -29799,8 +29804,8 @@ function cardPeople(card) {
   const members = castMembers(card.name, card.description);
   return members.length ? members.map((name) => {
     const sheet = castSheet(card.description, members, name);
-    return { id: cardPersonId(card.id, name), name, sheet, bio: castBio(sheet) };
-  }) : [{ id: card.id, name: card.name, sheet: card.description, bio: card.description }];
+    return { id: cardPersonId(card.id, name), name, sheet, personality: memberSections(card.personality || "", members, name), bio: castBio(sheet) };
+  }) : [{ id: card.id, name: card.name, sheet: card.description, personality: card.personality || "", bio: card.description }];
 }
 function cardPersonId(characterId, member) {
   return member ? `${characterId}#${member}` : characterId;
@@ -40592,7 +40597,7 @@ async function resolveContactProfile(contact, userId) {
       name: member || text9(character.name, 120) || contact.name,
       role: contact.role,
       description: text9(member && members.includes(member) ? castSheet(sheet, members, member) : sheet, 8000),
-      personality: text9(character.personality, 4000),
+      personality: text9(member && members.includes(member) ? memberSections(text9(character.personality, 40000), members, member) : character.personality, 8000),
       behavior: text9(character.scenario ?? character.mes_example, 3000),
       source: `character:${contact.source.characterId}`
     };
@@ -41477,14 +41482,14 @@ async function socialKnownContext(state, account, owner, audience, userId, app) 
       };
   } else if (account.cardId && spindle.permissions.has("characters")) {
     const card = await spindle.characters.get(parseCardPersonId(account.cardId).characterId, userId).catch(() => null);
-    const person = card && cardPeople({ id: text9(card.id, 180), name: text9(card.name, 120), description: text9(card.description, 40000) }).find((entry) => entry.id === account.cardId);
+    const person = card && cardPeople({ id: text9(card.id, 180), name: text9(card.name, 120), description: text9(card.description, 40000), personality: text9(card.personality, 40000) }).find((entry) => entry.id === account.cardId);
     if (person)
       profile = {
         id: account.cardId,
         kind: "character",
         name: person.name,
         identityBrief: text9(person.sheet, 6000),
-        personality: text9(card.personality, 2000)
+        personality: text9(person.personality, 2000)
       };
   }
   const known = buildSocialKnownContext(state, account, owner, { profile, audience });
@@ -41537,7 +41542,7 @@ async function socialFeedGuests(state, app, owner, userId) {
       avatarUrl = image?.url || "";
     }
     for (const person of cardPeople(card))
-      friends.push({ id: person.id, kind: "character", name: person.name, role: person.sheet.slice(0, 400), personality: card.personality.slice(0, 500), avatarUrl });
+      friends.push({ id: person.id, kind: "character", name: person.name, role: person.sheet.slice(0, 400), personality: person.personality.slice(0, 500), avatarUrl });
   }
   return friends;
 }

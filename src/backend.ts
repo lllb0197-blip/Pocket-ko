@@ -63,7 +63,7 @@ import { normalizeTrackerContextSettings, trackerContext, trackerMacroValue } fr
 import { assertPersonaAuthorship, callSummary, normalizeCallMarker } from './domain/phone-events.js'
 import { legacyActionRoute, normalizePocketRoute } from './domain/navigation.js'
 import { applyTrackerOperation, materializeTracker, normalizeTracker, setTrackerClockPaused, trackerKey, uniqueTrackerKey, validateTrackerConfig } from './domain/trackers.js'
-import { cardPeople, cardPersonId, castMembers, castSheet, parseCardPersonId } from './domain/cast.js'
+import { cardPeople, cardPersonId, castMembers, castSheet, memberSections, parseCardPersonId } from './domain/cast.js'
 import { contactAccent, contactSourceKey, ensureDirectConversation, normalizeAvatarFocus, normalizeContactCollections, normalizePocketContact, stableContactAccent } from './domain/contacts.js'
 import { applyNpcBankProfile, contactFromNpcBank, findNpcBankMatch, isFutureNpcBank, normalizeNpcBank, normalizeNpcBankName, NPC_BANK_PATH, removeNpcBankEntry, upsertNpcBankFromContact } from './domain/npc-bank.js'
 import { actorAsGenerationContact, conversationActorIds, ensureDirectActorConversation, ensureDiscoveredActor, ensureExternalDirectConversation, matchingActorIds, normalizeActorName, normalizeDiscoveredActors, promoteDiscoveredActor, resolvePocketActor } from './domain/actors.js'
@@ -1760,7 +1760,7 @@ async function resolveContactProfile(contact: PocketContact, userId?: string): P
     const members = member ? castMembers(text(character.name, 120), sheet) : []
     return {
       name: member || text(character.name, 120) || contact.name, role: contact.role,
-      description: text(member && members.includes(member) ? castSheet(sheet, members, member) : sheet, 8_000), personality: text(character.personality, 4_000),
+      description: text(member && members.includes(member) ? castSheet(sheet, members, member) : sheet, 8_000), personality: text(member && members.includes(member) ? memberSections(text(character.personality, 40_000), members, member) : character.personality, 8_000),
       behavior: text(character.scenario ?? character.mes_example, 3_000), source: `character:${contact.source.characterId}`,
     }
   }
@@ -2523,9 +2523,9 @@ async function socialKnownContext(state: PhoneState, account: SocialAccount, own
       textingStyle: contact.phoneProfile?.textingStyle }
   } else if (account.cardId && spindle.permissions.has('characters')) {
     const card: any = await (spindle.characters.get as any)(parseCardPersonId(account.cardId).characterId, userId).catch(() => null)
-    const person = card && cardPeople({ id: text(card.id, 180), name: text(card.name, 120), description: text(card.description, 40_000) }).find(entry => entry.id === account.cardId)
+    const person = card && cardPeople({ id: text(card.id, 180), name: text(card.name, 120), description: text(card.description, 40_000), personality: text(card.personality, 40_000) }).find(entry => entry.id === account.cardId)
     if (person) profile = { id: account.cardId, kind: 'character', name: person.name,
-      identityBrief: text(person.sheet, 6000), personality: text(card.personality, 2000) }
+      identityBrief: text(person.sheet, 6000), personality: text(person.personality, 2000) }
   }
   const known = buildSocialKnownContext(state, account, owner, { profile, audience })
   if (!known) return null
@@ -2562,7 +2562,7 @@ async function socialFeedGuests(state: PhoneState, app: import('./domain/social.
   for (const card of candidates.slice(0, 3)) {
     let avatarUrl = ''
     if (card.image_id && spindle.permissions.has('images')) { const image = await spindle.images.get(card.image_id, { specificity: 'sm', userId }).catch(() => null); avatarUrl = image?.url || '' }
-    for (const person of cardPeople(card)) friends.push({ id: person.id, kind: 'character', name: person.name, role: person.sheet.slice(0, 400), personality: card.personality.slice(0, 500), avatarUrl })
+    for (const person of cardPeople(card)) friends.push({ id: person.id, kind: 'character', name: person.name, role: person.sheet.slice(0, 400), personality: person.personality.slice(0, 500), avatarUrl })
   }
   return friends
 }
